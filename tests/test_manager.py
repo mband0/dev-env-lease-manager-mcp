@@ -1060,6 +1060,54 @@ class LeaseManagerTests(ManagerTestCase):
         attempts = list(reversed(manager.callback_attempts(lease_id=result["lease"]["id"], limit=10)["callback_attempts"]))
         self.assertEqual([attempt["event"] for attempt in attempts], ["dev_deploying", "deployed_for_qa"])
 
+    def test_stale_release_emits_external_event_with_recovery_context(self) -> None:
+        manager, _ = self.make_manager(
+            stale_after_seconds=1,
+            agent_hq={"base_url": "http://agent-hq.local"},
+        )
+        lease = manager.acquire("agent-hq-dev", "426", "cinder", branch="task-426", commit="direct-commit")["lease"]
+        manager.transition(lease["id"], "mark_deploying", "deploy")
+        old = (datetime.now(timezone.utc) - timedelta(seconds=120)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        manager.conn.execute("UPDATE leases SET heartbeat_at = ? WHERE id = ?", (old, lease["id"]))
+        captured_events: list[dict[str, object]] = []
+
+        class Response:
+            status = 200
+
+            def __enter__(self) -> "Response":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return b'{"ok":true}'
+
+        def fake_urlopen(request, timeout=15):
+            if is_active_owner_request(request):
+                return active_owner_response()
+            captured_events.append(json.loads(request.data.decode("utf-8")))
+            return Response()
+
+        with patch.dict("os.environ", {"AGENT_HQ_MCP_API_KEY": "agent-key"}), \
+             patch("dev_env_lease_manager.manager.urllib.request.urlopen", side_effect=fake_urlopen):
+            result = manager.release_stale_leases("operator")
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(len(captured_events), 1)
+        self.assertEqual(captured_events[0]["event"], "dev_deploy_stale_released")
+        self.assertEqual(captured_events[0]["queue_id"], lease["id"])
+        self.assertEqual(captured_events[0]["lease_id"], lease["id"])
+        self.assertEqual(captured_events[0]["release_reason"], "stale_released")
+        self.assertEqual(captured_events[0]["prior_lease_status"], "deploying")
+        self.assertEqual(captured_events[0]["task_id"], "426")
+        self.assertEqual(captured_events[0]["environment_id"], "agent-hq-dev")
+
+        attempts = manager.callback_attempts(lease_id=lease["id"], limit=10)["callback_attempts"]
+        self.assertEqual(attempts[0]["event"], "dev_deploy_stale_released")
+        self.assertEqual(attempts[0]["payload"]["release_reason"], "stale_released")
+        self.assertEqual(attempts[0]["payload"]["prior_lease_status"], "deploying")
+
     def test_direct_deploy_failure_callback_includes_error_summary(self) -> None:
         manager, tmp = self.make_manager(deploy_command="python3 -c 'import sys; sys.exit(3)'")
         source = Path(tmp.name) / "source"

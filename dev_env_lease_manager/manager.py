@@ -105,6 +105,7 @@ def qa_fixture_task_rejection(task_id: Any) -> Dict[str, Any]:
 class LeaseManager:
     def __init__(self, config: LeaseManagerConfig):
         self.config = config
+        self._configured_environment_ids = {env.id for env in config.environments}
         self.conn = connect(config.data_path)
         self._queue_wake_environments: set[str] = set()
         self._queue_wake_pending: set[str] = set()
@@ -115,11 +116,16 @@ class LeaseManager:
         self.conn.close()
 
     def _environment(self, environment_id: str) -> Optional[Dict[str, Any]]:
+        # Registry rows retain historical leases after configuration changes.
+        # Only the current configuration authorizes new environment use.
+        if environment_id not in self._configured_environment_ids:
+            return None
         return row_to_dict(self.conn.execute("SELECT * FROM environments WHERE id = ?", (environment_id,)).fetchone())
 
     def _environments(self) -> list[Dict[str, Any]]:
         rows = self.conn.execute("SELECT * FROM environments ORDER BY id").fetchall()
-        return [env for env in (row_to_dict(row) for row in rows) if env]
+        return [env for env in (row_to_dict(row) for row in rows)
+                if env and env["id"] in self._configured_environment_ids]
 
     def _environment_tags(self, env: Optional[Dict[str, Any]]) -> set[str]:
         tags = (env or {}).get("tags") or []
@@ -1119,7 +1125,8 @@ class LeaseManager:
 
     def _send_callback(self, queue: Dict[str, Any], event: str, message: str,
                        lease: Optional[Dict[str, Any]] = None,
-                       error: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                       error: Optional[Dict[str, Any]] = None,
+                       extra_payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         callback_url = self._callback_url(queue.get("callback_url"))
         env = self._environment(str(queue["environment_id"])) or {}
         lease_id = (lease or {}).get("id") or queue.get("lease_id") or queue["id"]
@@ -1153,6 +1160,8 @@ class LeaseManager:
             failure_phase = self._failure_phase_from_error(error)
             if failure_phase:
                 payload["phase"] = failure_phase
+        if extra_payload:
+            payload.update(extra_payload)
 
         if not callback_url:
             attempt_id = self._record_callback_attempt(
@@ -1247,6 +1256,46 @@ class LeaseManager:
                 payload=payload,
             )
             return {"ok": False, "error": str(exc), "payload": payload, "attempt_id": attempt_id}
+
+    def _queue_for_stale_release(self, lease: Dict[str, Any]) -> Dict[str, Any]:
+        queue = row_to_dict(self.conn.execute(
+            """
+            SELECT *
+            FROM deploy_queue
+            WHERE lease_id = ?
+            ORDER BY
+              CASE status WHEN 'deploying' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END,
+              updated_at DESC,
+              requested_at DESC,
+              id DESC
+            LIMIT 1
+            """,
+            (str(lease["id"]),),
+        ).fetchone())
+        if queue:
+            return queue
+        metadata = dict(lease.get("metadata") or {})
+        requested_environment_id = str(metadata.get("requested_environment_id") or lease.get("environment_id"))
+        assigned_environment_id = str(metadata.get("assigned_environment_id") or lease.get("environment_id"))
+        return {
+            "id": str(lease["id"]),
+            "environment_id": str(lease["environment_id"]),
+            "task_id": str(lease["task_id"]),
+            "agent_id": lease.get("agent_id"),
+            "agent_name": lease.get("agent_name"),
+            "branch": lease.get("branch"),
+            "commit_sha": lease.get("commit_sha"),
+            "source_repo_path": metadata.get("source_repo_path"),
+            "status": lease.get("status") or "deploying",
+            "callback_url": self.config.agent_hq_base_url,
+            "callback_api_key": None,
+            "metadata": {
+                **metadata,
+                "requested_environment_id": requested_environment_id,
+                "assigned_environment_id": assigned_environment_id,
+                "stale_release_fallback": True,
+            },
+        }
 
     def _direct_deploy_callback_queue(self, *, environment_id: str, requested_environment_id: str,
                                       task_id: str, lease_id: str, agent_id: Optional[str],
@@ -1670,7 +1719,8 @@ class LeaseManager:
         return {"ok": True, "lease": self._lease(lease_id)}
 
     def release(self, lease_id: str, actor: str, reason: str, message: Optional[str] = None,
-                sweep_queue_after_release: bool = True) -> Dict[str, Any]:
+                sweep_queue_after_release: bool = True,
+                callback_extra_payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         if reason not in RELEASE_REASON_TO_STATUS:
             return {"ok": False, "error": "invalid_release_reason", "allowed_reasons": sorted(RELEASE_REASON_TO_STATUS)}
         if not actor:
@@ -1701,6 +1751,18 @@ class LeaseManager:
         self._event(lease_id, lease["environment_id"], lease["task_id"], actor, "release", from_status, to_status, reason, message)
         updated = self._lease(lease_id)
         result = {"ok": True, "status": to_status, "lease": updated, "release_reason": reason, "agent_hq_note": self.release_note(updated, message)}
+        if reason == "stale_released" and updated:
+            stale_queue = self._queue_for_stale_release(updated)
+            extra_payload = dict(callback_extra_payload or {})
+            extra_payload.setdefault("release_reason", reason)
+            extra_payload.setdefault("prior_lease_status", from_status)
+            result["callback"] = self._send_callback(
+                stale_queue,
+                "dev_deploy_stale_released",
+                message or "Stale deploy lease was auto-released after heartbeat expiry.",
+                lease=updated,
+                extra_payload=extra_payload,
+            )
         if sweep_queue_after_release:
             result["queue_sweep"] = self._wake_deploy_queue(str(lease["environment_id"]))
         return result
@@ -1728,9 +1790,7 @@ class LeaseManager:
         return result
 
     def status(self, environment_id: Optional[str] = None, include_events: bool = False) -> Dict[str, Any]:
-        params: Iterable[Any] = (environment_id,) if environment_id else ()
-        where = "WHERE id = ?" if environment_id else ""
-        envs = [row_to_dict(r) for r in self.conn.execute(f"SELECT * FROM environments {where} ORDER BY id", tuple(params)).fetchall()]
+        envs = [self._environment(environment_id)] if environment_id else self._environments()
         now_dt = parse_time(utc_now())
         output = []
         for env in envs:
@@ -1796,6 +1856,7 @@ class LeaseManager:
                 continue
             if not lease:
                 continue
+            prior_active_status = lease["status"]
             if lease["status"] != "stale":
                 self.conn.execute("UPDATE leases SET status = 'stale' WHERE id = ?", (lease["id"],))
                 self._event(lease["id"], lease["environment_id"], lease["task_id"], actor, "mark_stale", lease["status"], "stale")
@@ -1810,6 +1871,7 @@ class LeaseManager:
                 "stale_released",
                 message or "stale lease released by MCP preflight cleanup",
                 sweep_queue_after_release=True,
+                callback_extra_payload={"prior_lease_status": prior_active_status},
             )
             if result.get("ok"):
                 released.append(result.get("lease"))

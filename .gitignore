@@ -14,3 +14,6 @@ data/
 
 # Host-specific environment config (absolute paths, per-machine)
 config/environments.json
+
+# Host-specific config backups
+config/environments.json.bak-*
