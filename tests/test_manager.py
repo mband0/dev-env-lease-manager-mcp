@@ -407,6 +407,77 @@ class LeaseManagerTests(ManagerTestCase):
         self.assertEqual(result["error"], "environment_integrity_failure")
         self.assertIn("not product failure", result["next_action"])
 
+    def test_deployed_for_qa_persists_full_served_commit_for_abbreviated_lease(self) -> None:
+        full = "f6e47f254fafd339c53bf5f73a6e307cfcdd0f87"
+        manager, _ = self.make_manager()
+        lease = manager.acquire("agent-hq-dev", "3526", "cinder", commit=full[:7])["lease"]
+        manager.transition(lease["id"], "mark_deploying", "deploy")
+        deployed = manager.transition(lease["id"], "mark_deployed_for_qa", "deploy", {"served_commit": full})
+
+        self.assertTrue(deployed["ok"])
+        self.assertEqual(deployed["lease"]["commit_sha"], full)
+        self.assertEqual(manager.status("agent-hq-dev")["environments"][0]["active_lease"]["commit_sha"], full)
+        valid = manager.validate_qa("3526", full, environment_id="agent-hq-dev", lease_id=lease["id"])
+        self.assertTrue(valid["ok"])
+        self.assertEqual(valid["attested_commit"], full)
+        self.assertFalse(manager.validate_qa("3526", full[:7], lease_id=lease["id"])["ok"])
+        self.assertFalse(manager.validate_qa("3526", "0" * 40, lease_id=lease["id"])["ok"])
+        self.assertFalse(manager.validate_qa("3527", full, lease_id=lease["id"])["ok"])
+        self.assertFalse(manager.validate_qa("3526", full, lease_id="missing-lease")["ok"])
+
+    def test_deployed_for_qa_refuses_served_commit_that_contradicts_lease(self) -> None:
+        manager, _ = self.make_manager()
+        lease = manager.acquire("agent-hq-dev", "3526", "cinder", commit="f6e47f2")["lease"]
+        manager.transition(lease["id"], "mark_deploying", "deploy")
+
+        result = manager.transition(lease["id"], "mark_deployed_for_qa", "deploy",
+                                    {"served_commit": "a" * 40})
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"], "environment_integrity_failure")
+        current = manager._lease(lease["id"])
+        self.assertEqual(current["status"], "deploying")
+        self.assertEqual(current["commit_sha"], "f6e47f2")
+
+    def test_validate_qa_resolves_legacy_abbreviated_lease_from_deploy_evidence(self) -> None:
+        full = "f6e47f254fafd339c53bf5f73a6e307cfcdd0f87"
+        manager, _ = self.make_manager()
+        lease = manager.acquire("agent-hq-dev", "3526", "cinder", commit=full[:7])["lease"]
+        manager.transition(lease["id"], "mark_deploying", "deploy")
+        manager.transition(lease["id"], "mark_deployed_for_qa", "deploy", {"served_commit": full})
+        # Leases deployed before served commits were persisted kept the abbreviation.
+        manager.conn.execute("UPDATE leases SET commit_sha = ? WHERE id = ?", (full[:7], lease["id"]))
+
+        self.assertTrue(manager.validate_qa("3526", full, lease_id=lease["id"])["ok"])
+        self.assertFalse(manager.validate_qa("3526", "f6e47f2" + "0" * 33, lease_id=lease["id"])["ok"])
+
+    def test_validate_qa_fails_closed_for_mismatched_environment_with_lease_id(self) -> None:
+        manager, _ = self.make_manager(extra_environments=[{
+            "id": "agency-crm-dev",
+            "label": "Agency CRM Dev",
+            "base_url": "http://127.0.0.1:3641",
+            "repo_path": str(Path(tempfile.gettempdir()) / "agency-crm-dev"),
+        }])
+        lease = manager.acquire("agent-hq-dev", "3526", "cinder", commit="abc1234")["lease"]
+        manager.transition(lease["id"], "mark_deploying", "deploy")
+        manager.transition(lease["id"], "mark_deployed_for_qa", "deploy")
+
+        result = manager.validate_qa("3526", "abc1234", environment_id="agency-crm-dev", lease_id=lease["id"])
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"], "environment_integrity_failure")
+        self.assertIn("environment_id agent-hq-dev does not match", result["errors"][0])
+        self.assertTrue(manager.validate_qa("3526", "abc1234", environment_id="agent-hq-dev", lease_id=lease["id"])["ok"])
+
+    def test_validate_qa_fails_closed_without_commit_evidence(self) -> None:
+        manager, _ = self.make_manager()
+        lease = manager.acquire("agent-hq-dev", "3526", "cinder")["lease"]
+        manager.transition(lease["id"], "mark_deploying", "deploy")
+        manager.transition(lease["id"], "mark_deployed_for_qa", "deploy")
+
+        self.assertIn("has no attested commit", manager.validate_qa("3526", "a" * 40, lease_id=lease["id"])["errors"][0])
+        self.assertIn("QA commit is required", manager.validate_qa("3526", "", lease_id=lease["id"])["errors"][0])
+
     def test_lease_aware_deploy_dry_run_keeps_environment_locked_for_qa(self) -> None:
         manager, tmp = self.make_manager()
         source = Path(tmp.name) / "source"

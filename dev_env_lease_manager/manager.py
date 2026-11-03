@@ -38,6 +38,14 @@ from .models import (
 CALLBACK_SOURCE = "dev_environment_lease_manager"
 QA_FIXTURE_TASK_ID_PREFIX = "999"
 QA_FIXTURE_TASK_ID_LENGTH = 6
+FULL_COMMIT_SHA_LENGTH = 40
+
+
+def is_full_commit_sha(value: Any) -> bool:
+    text = str(value or "").strip().lower()
+    return len(text) == FULL_COMMIT_SHA_LENGTH and all(ch in "0123456789abcdef" for ch in text)
+
+
 PROTECTED_BRANCH_REFS = {
     "main",
     "master",
@@ -219,6 +227,46 @@ class LeaseManager:
 
     def _lease(self, lease_id: str) -> Optional[Dict[str, Any]]:
         return row_to_dict(self.conn.execute("SELECT * FROM leases WHERE id = ?", (lease_id,)).fetchone())
+
+    def _served_commit_for_lease(self, lease_commit: Optional[str], served_commit: str) -> Optional[str]:
+        """Return the more specific of the lease and served commits, or None when they contradict."""
+        current = str(lease_commit or "").strip()
+        served = served_commit.strip()
+        if not current or current.lower() == served.lower():
+            return current or served
+        if commit_matches_expected(served, current):
+            return served
+        if commit_matches_expected(current, served):
+            return current
+        return None
+
+    def _attested_commit(self, lease: Dict[str, Any]) -> Optional[str]:
+        """Exact commit a lease attests for QA.
+
+        Leases recorded with an abbreviated SHA before served commits were persisted
+        resolve through their own latest deployed_for_qa evidence, never by prefix.
+        """
+        commit = str(lease.get("commit_sha") or "").strip()
+        if not commit or is_full_commit_sha(commit):
+            return commit or None
+        row = self.conn.execute(
+            """
+            SELECT payload_json
+            FROM lease_events
+            WHERE lease_id = ? AND event_type = 'mark_deployed_for_qa'
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (str(lease["id"]),),
+        ).fetchone()
+        if row:
+            try:
+                served = json.loads(row["payload_json"] or "{}").get("served_commit")
+            except (TypeError, ValueError, AttributeError):
+                served = None
+            if is_full_commit_sha(served) and commit_matches_expected(str(served), commit):
+                return str(served).strip()
+        return commit
 
     def _callback_url(self, callback_url: Optional[str]) -> Optional[str]:
         return callback_url or self.config.agent_hq_base_url
@@ -1591,8 +1639,17 @@ class LeaseManager:
         if to_status == "deployed_for_qa":
             fields["deployed_at"] = now
             served_commit = payload.get("served_commit") if isinstance(payload, dict) else None
-            if served_commit and not lease.get("commit_sha"):
-                fields["commit_sha"] = str(served_commit)
+            if served_commit:
+                attested = self._served_commit_for_lease(lease.get("commit_sha"), str(served_commit))
+                if attested is None:
+                    return {
+                        "ok": False,
+                        "error": "environment_integrity_failure",
+                        "errors": [f"served commit {served_commit} does not match lease commit {lease.get('commit_sha')}"],
+                        "lease": lease,
+                    }
+                if attested != lease.get("commit_sha"):
+                    fields["commit_sha"] = attested
         if to_status == "prod_deploying":
             fields["prod_deploying_at"] = now
         assignments = ", ".join(f"{key} = ?" for key in fields)
@@ -1792,10 +1849,18 @@ class LeaseManager:
         if not lease:
             return {"ok": False, "error": "active_lease_not_found"}
         errors = []
+        if environment_id and str(lease.get("environment_id")) != str(environment_id):
+            errors.append(f"lease environment_id {lease.get('environment_id')} does not match QA environment_id {environment_id}")
         if str(lease.get("task_id")) != str(task_id):
             errors.append(f"lease task_id {lease.get('task_id')} does not match QA task_id {task_id}")
-        if lease.get("commit_sha") and commit and str(lease.get("commit_sha")) != str(commit):
-            errors.append(f"lease commit {lease.get('commit_sha')} does not match QA commit {commit}")
+        expected_commit = str(commit or "").strip()
+        attested_commit = self._attested_commit(lease)
+        if not expected_commit:
+            errors.append("QA commit is required")
+        elif not attested_commit:
+            errors.append(f"lease {lease.get('id')} has no attested commit")
+        elif attested_commit.lower() != expected_commit.lower():
+            errors.append(f"lease commit {attested_commit} does not match QA commit {commit}")
         if lease.get("status") not in {"deployed_for_qa", "prod_deploying"}:
             errors.append(f"lease status {lease.get('status')} is not ready for QA")
         if errors:
@@ -1806,7 +1871,7 @@ class LeaseManager:
                 "lease": lease,
                 "next_action": "Do not QA this environment. Treat commit mismatch as environment integrity failure, not product failure.",
             }
-        return {"ok": True, "lease": lease}
+        return {"ok": True, "lease": lease, "attested_commit": attested_commit}
 
     def review_evidence(self, lease: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
         if not lease:
