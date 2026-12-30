@@ -33,6 +33,7 @@ QUEUE_TERMINAL_STATUSES = {
 }
 
 RELEASE_REASON_TO_STATUS = {
+    "qa_passed": "released",
     "deploy_failed": "deploy_failed",
     "qa_failed": "qa_failed",
     "prod_failed": "prod_failed",
@@ -44,6 +45,7 @@ RELEASE_REASON_TO_STATUS = {
 }
 
 RELEASE_REASON_ALLOWED_FROM = {
+    "qa_passed": {"deployed_for_qa"},
     "deploy_failed": {"deploying", "stale"},
     "qa_failed": {"deployed_for_qa", "stale"},
     "prod_failed": {"prod_deploying", "stale"},

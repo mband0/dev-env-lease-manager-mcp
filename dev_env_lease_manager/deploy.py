@@ -1047,6 +1047,12 @@ class NativeProductionDeployer(NativeDevDeployer):
                 checkout_safety = self._checkout_safety(production_repo_path, metadata)
                 commit_check = self._verify_expected_commit(production_repo_path, remote, branch, str(expected_commit or ""), timeout_seconds)
                 previous_sha = self._git(production_repo_path, "rev-parse", "HEAD", timeout=timeout_seconds, check=False).stdout.strip() or None
+                baseline = (lock_metadata or {}).get("approved_baseline")
+                if baseline:
+                    if (previous_sha != baseline or commit_check["remote_head"] != expected_commit
+                        or self._git(production_repo_path, "merge-base", "--is-ancestor", baseline, expected_commit,
+                                     timeout=timeout_seconds, check=False).returncode):
+                        raise NativeDeployError("release_baseline_changed_retest_required", {"failure_class":"checkout_failed"})
                 planned_actions = [
                     {"action": "fetch", "remote": remote, "branch": branch},
                     {"action": "reset_exact_commit", "commit": commit_check["resolved_commit"]},
@@ -1068,6 +1074,7 @@ class NativeProductionDeployer(NativeDevDeployer):
                     return base
                 command_env = os.environ.copy()
                 command_env.update({
+                    "APPROVED_BASELINE": str(baseline or ""),
                     "PRODUCTION_REPO_PATH": production_repo_path,
                     "PRODUCTION_REMOTE": remote,
                     "PRODUCTION_BRANCH": branch,

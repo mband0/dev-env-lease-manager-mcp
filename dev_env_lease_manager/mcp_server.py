@@ -411,7 +411,9 @@ def create_mcp_server(manager: LeaseManager) -> FastMCP:
     ) -> Dict[str, Any]:
         """Deploy an approved QA commit to production using exact-commit evidence.
 
-        Dry run is the default. A real deployment validates the lease/task/commit,
+        Dry run is the default. Event-enabled environments require a saved candidate
+        and matching approval. Use the original QA lease ID even after release. Retry
+        release_event_pending without reacquiring dev. Legacy deployment validates the lease/task/commit,
         marks the lease prod_deploying, updates production to the exact approved
         commit, builds, migrates, restarts PM2, health-checks, then releases done
         or prod_failed with structured deploy evidence.

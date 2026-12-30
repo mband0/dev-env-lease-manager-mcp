@@ -60,6 +60,11 @@ def main() -> int:
     run(["git", "-C", str(repo), "fetch", "--no-tags", remote, branch])
     resolved = run(["git", "-C", str(repo), "rev-parse", f"{expected}^{{commit}}"]).stdout.strip()
     ancestor = subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", resolved, f"{remote}/{branch}"])
+    if os.environ.get("APPROVED_BASELINE"):
+        base = run(["git","rev-parse","HEAD"],cwd=str(repo)).stdout.strip()
+        tip = run(["git","rev-parse",f"{remote}/{branch}"],cwd=str(repo)).stdout.strip()
+        if tip != resolved or base != os.environ["APPROVED_BASELINE"]:
+            raise SystemExit("approved baseline changed, require integration QA")
     if ancestor.returncode != 0:
         raise SystemExit(f"expected commit {resolved} is not reachable from {remote}/{branch}")
     run(["git", "-C", str(repo), "reset", "--hard", resolved])
@@ -73,6 +78,8 @@ def main() -> int:
     subprocess.run(["pm2", "delete", pm2_name], text=True, capture_output=True)
     run(["pm2", "start", "scripts/run-production.sh", "--name", pm2_name, "--interpreter", "/bin/bash"], cwd=str(repo), env=deploy_env, timeout=120)
     health = wait_for_health(f"http://127.0.0.1:{port}/api/system/health")
+    from verify_agency_build import verify_build
+    verify_build(repo, pm2_name, port)
     deployed = run(["git", "-C", str(repo), "rev-parse", "HEAD"]).stdout.strip()
     if deployed != resolved:
         raise SystemExit(f"deployed commit {deployed} does not match expected {resolved}")

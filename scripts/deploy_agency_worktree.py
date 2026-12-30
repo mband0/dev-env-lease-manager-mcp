@@ -169,6 +169,8 @@ def main() -> int:
     if health_check:
         health_url = os.environ.get("AGENCY_CRM_HEALTH_URL", f"{url}/api/system/health")
         wait_for_health(health_url)
+        from verify_agency_build import verify_build
+        verify_build(dev_repo_path, pm2_name, port)
 
     state_dir.mkdir(parents=True, exist_ok=True)
     (state_dir / "current-target.json").write_text(

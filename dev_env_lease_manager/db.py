@@ -53,6 +53,16 @@ def init_schema(conn: sqlite3.Connection) -> None:
       metadata_json TEXT NOT NULL DEFAULT '{}'
     );
 
+    CREATE TABLE IF NOT EXISTS release_events (
+      seq INTEGER PRIMARY KEY, task_id TEXT NOT NULL, lease_id TEXT NOT NULL REFERENCES leases(id),
+      payload TEXT NOT NULL, wake INTEGER NOT NULL, received_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE INDEX IF NOT EXISTS release_order ON release_events(task_id,seq);
+    CREATE TABLE IF NOT EXISTS release_candidates (
+      lease_id TEXT PRIMARY KEY REFERENCES leases(id), task_id TEXT NOT NULL, environment_id TEXT NOT NULL,
+      sha TEXT NOT NULL, baseline TEXT NOT NULL, qa_event INTEGER NOT NULL, approval_event INTEGER,
+      state TEXT NOT NULL, result TEXT
+    );
     CREATE TABLE IF NOT EXISTS lease_events (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       lease_id TEXT,

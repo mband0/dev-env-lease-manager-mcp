@@ -14,6 +14,7 @@ import urllib.request
 from uuid import uuid4
 
 from .config import LeaseManagerConfig
+from . import releases
 from .db import connect, sync_environments
 from .deploy import (
     DEPLOY_FAILURE_EVENTS,
@@ -1192,7 +1193,13 @@ class LeaseManager:
             method="POST",
         )
         api_key = self._callback_api_key(queue.get("callback_api_key"))
-        auth_present = bool(api_key)
+        settings = releases.policy(env)
+        if settings and settings.get("callback"):
+            # Only the configured HQ endpoint receives signatures. Never forward a caller key.
+            request = urllib.request.Request(settings["callback"], data=body, method="POST",
+                                             headers=releases.signed_callback(settings, body))
+            api_key = None
+        auth_present = bool(api_key or (settings and settings.get("callback")))
         if api_key:
             request.add_header("x-api-key", str(api_key))
 
@@ -1669,6 +1676,8 @@ class LeaseManager:
         if not lease:
             return {"ok": False, "error": "lease_not_found", "lease_id": lease_id}
 
+        if event_type == "mark_prod_deploying" and releases.policy(self._environment(lease["environment_id"]) or {}):
+            return {"ok": False, "error": "signed_release_candidate_required"}
         allowed_from, to_status = ALLOWED_TRANSITIONS[event_type]
         from_status = str(lease["status"])
         if from_status not in allowed_from:
@@ -1721,6 +1730,8 @@ class LeaseManager:
     def release(self, lease_id: str, actor: str, reason: str, message: Optional[str] = None,
                 sweep_queue_after_release: bool = True,
                 callback_extra_payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        if reason == "qa_passed" and not self.conn.in_transaction:
+            return {"ok":False,"error":"signed_qa_event_required"}
         if reason not in RELEASE_REASON_TO_STATUS:
             return {"ok": False, "error": "invalid_release_reason", "allowed_reasons": sorted(RELEASE_REASON_TO_STATUS)}
         if not actor:
@@ -1993,6 +2004,9 @@ class LeaseManager:
                 "errors": [f"lease environment_id {lease.get('environment_id')} does not match {environment_id}"],
                 "lease": lease,
             }
+        if releases.policy(env) or lease.get("release_reason") == "qa_passed":
+            return releases.deploy(self,env,lease,task_id,actor,expected_commit,services,health_check,
+                                   dry_run,timeout_seconds,database_policy)
         qa = self.validate_qa(task_id, expected_commit, environment_id, lease_id)
         if not qa.get("ok"):
             return qa
